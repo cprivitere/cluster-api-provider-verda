@@ -573,17 +573,28 @@ func clusterNameFor(machine *infrastructurev1alpha1.VerdaMachine) string {
 
 // networkAttachment decides the private-network placement of a
 // machine's instance, per the attachment rule (Chris's design, Nov
-// 27, 2026): control planes MUST join their cluster's network — the
-// endpoint proxy forwards to the control plane's pinned private
-// address, so a control plane off that network is a broken cluster.
-// Workers join a network only when their own spec explicitly names
-// one (spec.networkID/spec.subnetID); a worker that names none is
-// created unattached and reaches the API server through the
-// cluster's public endpoint — the flexible-join path, e.g. a GPU
-// worker in another location, whose subnet cannot be the cluster's.
-// (Production posture is the reverse default for workers — attach
-// everything and keep traffic private; the public join exists for
-// placement flexibility in this demo.)
+// 27, 2026; extended Nov 28): control planes MUST join their
+// cluster's network — the endpoint proxy forwards to the control
+// plane's pinned private address, so a control plane off that
+// network is a broken cluster. Workers join a network only when
+// their own spec asks for one, in two ways: explicitly, by naming
+// a network and subnet (spec.networkID/spec.subnetID — the only
+// way to attach to a network other than the cluster's own), or by
+// opting into the cluster's network with
+// spec.attachToClusterNetwork, which resolves the cluster's IDs
+// from the VerdaCluster status at reconcile time (the IDs are
+// provider-generated, so a template cannot name them in advance).
+// A worker that asks for neither is created unattached and
+// reaches the API server through the cluster's public endpoint —
+// the flexible-join path, e.g. a GPU worker in another location,
+// whose subnet cannot be the cluster's. The explicit pair takes
+// precedence over the opt-in. (Production posture is the reverse
+// default for workers — attach everything and keep traffic
+// private; the public join exists for placement flexibility in
+// this demo. It has a real cost, observed Nov 28: an unattached
+// worker cannot route to the API server's advertised private
+// address, so in-cluster API traffic and cross-node pod traffic
+// from it fail.)
 func (r *VerdaMachineReconciler) networkAttachment(ctx context.Context, machine *infrastructurev1alpha1.VerdaMachine) (string, string, error) {
 	if roleFor(machine) == cloud.RoleControlPlane {
 		return r.clusterAttachment(ctx, machine)
@@ -591,7 +602,13 @@ func (r *VerdaMachineReconciler) networkAttachment(ctx context.Context, machine 
 	if (machine.Spec.NetworkID == "") != (machine.Spec.SubnetID == "") {
 		return "", "", fmt.Errorf("spec.networkID and spec.subnetID must be set together")
 	}
-	return machine.Spec.NetworkID, machine.Spec.SubnetID, nil
+	if machine.Spec.NetworkID != "" {
+		return machine.Spec.NetworkID, machine.Spec.SubnetID, nil
+	}
+	if machine.Spec.AttachToClusterNetwork {
+		return r.clusterAttachment(ctx, machine)
+	}
+	return "", "", nil
 }
 
 // clusterAttachment returns the private network and subnet IDs of

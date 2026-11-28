@@ -72,6 +72,20 @@ type VerdaMachineSpec struct {
 	// private address from. See networkID.
 	// +optional
 	SubnetID string `json:"subnetID,omitempty"`
+
+	// attachToClusterNetwork attaches a worker instance to its own
+	// cluster's private network — the network the cluster
+	// controller provisions and records in the VerdaCluster status —
+	// instead of naming one explicitly. The network and subnet IDs
+	// are provider-generated and cannot be known when a template is
+	// authored, so this is the practical way for a template to say
+	// "put this worker on the cluster network"; the reconciler
+	// resolves the IDs at reconcile time, exactly as it does for
+	// control planes, and retries until the network exists. The
+	// explicit networkID/subnetID pair takes precedence when both
+	// are set. Ignored for control planes (they always attach).
+	// +optional
+	AttachToClusterNetwork bool `json:"attachToClusterNetwork,omitempty"`
 }
 
 // Condition types and reasons the VerdaMachine reconciler

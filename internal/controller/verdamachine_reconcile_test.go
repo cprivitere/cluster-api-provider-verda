@@ -387,6 +387,78 @@ func TestReconcileWorkerRejectsHalfNamedNetwork(t *testing.T) {
 	}
 }
 
+// A worker that opts into the cluster network joins it, with the
+// IDs resolved from the VerdaCluster status — the template cannot
+// name them in advance, they are provider-generated.
+func TestReconcileWorkerJoinsClusterNetworkWhenOptedIn(t *testing.T) {
+	ctx := context.Background()
+	cloudClient := cloud.NewFakeClient()
+	machine := ownedTestMachine()
+	machine.Labels = map[string]string{clusterNameLabel: testClusterName}
+	machine.Spec.AttachToClusterNetwork = true
+	r := networkTestReconciler(t, cloudClient, networkTestObjects(machine, true)...)
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: testMachineName, Namespace: testNamespace}}
+
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	createReq := theInstance(t, ctx, cloudClient)
+	if createReq.Network != testNetworkID || createReq.Subnet != testSubnetID {
+		t.Errorf("instance created on network %q subnet %q, want the cluster's %q/%q",
+			createReq.Network, createReq.Subnet, testNetworkID, testSubnetID)
+	}
+	if createReq.PrivateIP == nil || *createReq.PrivateIP != verdasdk.IPAllocAuto {
+		t.Errorf("worker private allocation = %v, want auto", createReq.PrivateIP)
+	}
+}
+
+// An opted-in worker waits for the cluster network like a control
+// plane does: creating it off-network first would strand it.
+func TestReconcileWorkerOptInWaitsForClusterNetwork(t *testing.T) {
+	ctx := context.Background()
+	cloudClient := cloud.NewFakeClient()
+	machine := ownedTestMachine()
+	machine.Labels = map[string]string{clusterNameLabel: testClusterName}
+	machine.Spec.AttachToClusterNetwork = true
+	r := networkTestReconciler(t, cloudClient, networkTestObjects(machine, false)...)
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: testMachineName, Namespace: testNamespace}}
+
+	if _, err := r.Reconcile(ctx, req); err == nil {
+		t.Fatal("Reconcile succeeded before the cluster network was provisioned, want an error")
+	}
+	instances, err := cloudClient.ListInstances(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListInstances: %v", err)
+	}
+	if len(instances) != 0 {
+		t.Errorf("cloud has %d instances, want 0 while waiting for the cluster network", len(instances))
+	}
+}
+
+// The explicit network/subnet pair takes precedence over the
+// cluster-network opt-in: naming a network is how a worker joins
+// one other than its cluster's.
+func TestReconcileWorkerExplicitNetworkBeatsOptIn(t *testing.T) {
+	ctx := context.Background()
+	cloudClient := cloud.NewFakeClient()
+	machine := ownedTestMachine()
+	machine.Labels = map[string]string{clusterNameLabel: testClusterName}
+	machine.Spec.AttachToClusterNetwork = true
+	machine.Spec.NetworkID = "network-9999"
+	machine.Spec.SubnetID = "subnet-9999"
+	r := networkTestReconciler(t, cloudClient, networkTestObjects(machine, true)...)
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: testMachineName, Namespace: testNamespace}}
+
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	createReq := theInstance(t, ctx, cloudClient)
+	if createReq.Network != "network-9999" || createReq.Subnet != "subnet-9999" {
+		t.Errorf("instance created on network %q subnet %q, want the explicit network-9999/subnet-9999",
+			createReq.Network, createReq.Subnet)
+	}
+}
+
 // While the cluster network is not provisioned yet, a control
 // plane must not be created off-network (its attachment is
 // enforced): the reconcile errors and no instance appears.
