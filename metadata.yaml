@@ -1,0 +1,9 @@
+# clusterctl provider metadata for the Verda infrastructure
+# provider (CAPVE). One release series: v0.1.x, built against
+# the Cluster API v1beta2 contract (CAPI v1.14.4).
+apiVersion: clusterctl.cluster.x-k8s.io/v1alpha3
+kind: Metadata
+releaseSeries:
+  - major: 0
+    minor: 1
+    contract: v1beta2
