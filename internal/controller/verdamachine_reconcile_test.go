@@ -459,6 +459,55 @@ func TestReconcileWorkerExplicitNetworkBeatsOptIn(t *testing.T) {
 	}
 }
 
+// A machine that names an OS volume size is created with that
+// size in the create request — the platform default (50 GB) is
+// too small for image-heavy workload classes, and the OS volume
+// is the node's ephemeral storage. The volume takes the
+// machine's name so it can be traced back from the volume list.
+func TestReconcileRequestsOSVolumeSize(t *testing.T) {
+	ctx := context.Background()
+	cloudClient := cloud.NewFakeClient()
+	machine := ownedTestMachine()
+	machine.Labels = map[string]string{clusterNameLabel: testClusterName}
+	machine.Spec.OSVolumeSizeGB = 150
+	r := networkTestReconciler(t, cloudClient, networkTestObjects(machine, true)...)
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: testMachineName, Namespace: testNamespace}}
+
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	createReq := theInstance(t, ctx, cloudClient)
+	if createReq.OSVolume == nil {
+		t.Fatal("create request carries no OS volume spec, want size 150")
+	}
+	if createReq.OSVolume.Size != 150 {
+		t.Errorf("OS volume size = %d, want 150", createReq.OSVolume.Size)
+	}
+	if createReq.OSVolume.Name != testMachineName {
+		t.Errorf("OS volume name = %q, want the machine name %q", createReq.OSVolume.Name, testMachineName)
+	}
+}
+
+// A machine that names no OS volume size keeps the platform
+// default: the create request carries no OS volume spec at all,
+// so existing templates are unaffected by the field existing.
+func TestReconcileKeepsDefaultOSVolume(t *testing.T) {
+	ctx := context.Background()
+	cloudClient := cloud.NewFakeClient()
+	machine := ownedTestMachine()
+	machine.Labels = map[string]string{clusterNameLabel: testClusterName}
+	r := networkTestReconciler(t, cloudClient, networkTestObjects(machine, true)...)
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: testMachineName, Namespace: testNamespace}}
+
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	createReq := theInstance(t, ctx, cloudClient)
+	if createReq.OSVolume != nil {
+		t.Errorf("create request carries OS volume %+v, want none (platform default)", createReq.OSVolume)
+	}
+}
+
 // While the cluster network is not provisioned yet, a control
 // plane must not be created off-network (its attachment is
 // enforced): the reconcile errors and no instance appears.

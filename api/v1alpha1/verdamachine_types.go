@@ -86,6 +86,18 @@ type VerdaMachineSpec struct {
 	// are set. Ignored for control planes (they always attach).
 	// +optional
 	AttachToClusterNetwork bool `json:"attachToClusterNetwork,omitempty"`
+
+	// osVolumeSizeGB requests an OS volume of this size in GB for
+	// the instance, instead of the platform default (50 GB at the
+	// time of writing). Zero leaves the default in place: the
+	// create call then carries no OS volume spec at all, so
+	// existing templates are unaffected. Size it for the node's
+	// workload class — the OS volume is also the node's ephemeral
+	// storage, and image-heavy classes (GPU inference serving:
+	// runtime image plus model cache) outgrow the default.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	OSVolumeSizeGB int `json:"osVolumeSizeGB,omitempty"`
 }
 
 // Condition types and reasons the VerdaMachine reconciler

@@ -81,6 +81,18 @@ spec:
                   because the endpoint proxy forwards to the control plane's
                   pinned private address.
                 type: string
+              osVolumeSizeGB:
+                description: |-
+                  osVolumeSizeGB requests an OS volume of this size in GB for
+                  the instance, instead of the platform default (50 GB at the
+                  time of writing). Zero leaves the default in place: the
+                  create call then carries no OS volume spec at all, so
+                  existing templates are unaffected. Size it for the node's
+                  workload class — the OS volume is also the node's ephemeral
+                  storage, and image-heavy classes (GPU inference serving:
+                  runtime image plus model cache) outgrow the default.
+                minimum: 0
+                type: integer
               providerID:
                 description: |-
                   providerID is the Verda instance this machine manages, in the

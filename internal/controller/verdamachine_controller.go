@@ -295,6 +295,17 @@ func (r *VerdaMachineReconciler) findOrCreateInstance(ctx context.Context, machi
 		createReq.PublicIP = &public
 	}
 
+	// An explicit OS volume size overrides the platform default
+	// (see VerdaMachineSpec.OSVolumeSizeGB); unset keeps the
+	// default. The volume takes the machine's name: unique per
+	// machine, and traceable back from the volume list.
+	if machine.Spec.OSVolumeSizeGB > 0 {
+		createReq.OSVolume = &verdasdk.OSVolumeCreateRequest{
+			Name: machine.Name,
+			Size: machine.Spec.OSVolumeSizeGB,
+		}
+	}
+
 	inst, err := r.Cloud.CreateInstance(ctx, createReq)
 	if err != nil {
 		return nil, fmt.Errorf("creating instance: %w", err)
