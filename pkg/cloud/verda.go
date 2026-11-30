@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strings"
 
 	"github.com/verda-cloud/verdacloud-sdk-go/pkg/verda"
 )
@@ -64,8 +65,50 @@ func NewClientFromEnv() (Client, error) {
 	return NewClient(clientID, clientSecret)
 }
 
+// isAuthError reports whether err is the Verda API rejecting the
+// SDK's stored refresh token. The SDK renews an expired access
+// token with its refresh token and never falls back to the
+// client-credentials grant when the refresh is rejected, so one
+// rejection poisons every later call in the process (Nov 29,
+// 2026: the manager froze twice this way, once blocking a machine
+// deletion). Detection matches the token endpoint's API error,
+// with the SDK middleware's wrapper text as a fallback.
+func isAuthError(err error) bool {
+	var apiErr *verda.APIError
+	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusBadRequest &&
+		strings.Contains(apiErr.Message, "Refresh token") {
+		return true
+	}
+	return err != nil && strings.Contains(err.Error(), "failed to get authentication token")
+}
+
+// withAuthRetry runs fn and, if it fails with an authentication
+// error, forces a fresh client-credentials grant and retries fn
+// once. The fresh grant replaces the SDK's stored token chain —
+// the state a manager restart used to be required to clear.
+func withAuthRetry[T any](ctx context.Context, c *verdaClient, fn func() (T, error)) (T, error) {
+	v, err := fn()
+	if err == nil || !isAuthError(err) {
+		return v, err
+	}
+	if _, authErr := c.sdk.Auth.AuthenticateContext(ctx); authErr != nil {
+		return v, err
+	}
+	return fn()
+}
+
+// withAuthRetryErr is withAuthRetry for calls returning only an error.
+func withAuthRetryErr(ctx context.Context, c *verdaClient, fn func() error) error {
+	_, err := withAuthRetry(ctx, c, func() (struct{}, error) {
+		return struct{}{}, fn()
+	})
+	return err
+}
+
 func (c *verdaClient) CreateInstance(ctx context.Context, req verda.CreateInstanceRequest) (*verda.Instance, error) {
-	return c.sdk.Instances.Create(ctx, req)
+	return withAuthRetry(ctx, c, func() (*verda.Instance, error) {
+		return c.sdk.Instances.Create(ctx, req)
+	})
 }
 
 // isNotFoundError reports whether err is a Verda API 404.
@@ -75,7 +118,9 @@ func isNotFoundError(err error) bool {
 }
 
 func (c *verdaClient) GetInstance(ctx context.Context, id string) (*verda.Instance, error) {
-	inst, err := c.sdk.Instances.GetByID(ctx, id)
+	inst, err := withAuthRetry(ctx, c, func() (*verda.Instance, error) {
+		return c.sdk.Instances.GetByID(ctx, id)
+	})
 	if err != nil {
 		if isNotFoundError(err) {
 			return nil, fmt.Errorf("%w: instance %s", ErrNotFound, id)
@@ -86,11 +131,15 @@ func (c *verdaClient) GetInstance(ctx context.Context, id string) (*verda.Instan
 }
 
 func (c *verdaClient) ListInstances(ctx context.Context, opts *verda.ListInstancesOptions) ([]verda.Instance, error) {
-	return c.sdk.Instances.List(ctx, opts)
+	return withAuthRetry(ctx, c, func() ([]verda.Instance, error) {
+		return c.sdk.Instances.List(ctx, opts)
+	})
 }
 
 func (c *verdaClient) FindInstancesByTags(ctx context.Context, tags map[string]string) ([]verda.Instance, error) {
-	return c.sdk.Instances.List(ctx, &verda.ListInstancesOptions{Tags: TagFilters(tags)})
+	return withAuthRetry(ctx, c, func() ([]verda.Instance, error) {
+		return c.sdk.Instances.List(ctx, &verda.ListInstancesOptions{Tags: TagFilters(tags)})
+	})
 }
 
 // The delete action's volume semantics, per the source of record —
@@ -107,7 +156,9 @@ func (c *verdaClient) FindInstancesByTags(ctx context.Context, tags map[string]s
 // "Volume ID doesn't exist" (Nov 26, 2026). So: the OS volume is
 // governed by the flag and the nil default, never by enumeration.
 func (c *verdaClient) DeleteInstance(ctx context.Context, id string) error {
-	return c.sdk.Instances.Delete(ctx, []string{id}, []string{}, false)
+	return withAuthRetryErr(ctx, c, func() error {
+		return c.sdk.Instances.Delete(ctx, []string{id}, []string{}, false)
+	})
 }
 
 func (c *verdaClient) DeleteInstanceWithVolumes(ctx context.Context, id string) error {
@@ -130,7 +181,9 @@ func (c *verdaClient) DeleteInstanceWithVolumes(ctx context.Context, id string) 
 
 	// Delete the instance: with a nil volume list the API deletes
 	// the OS volume permanently and detaches the data volumes.
-	if err := c.sdk.Instances.Delete(ctx, []string{id}, nil, true); err != nil {
+	if err := withAuthRetryErr(ctx, c, func() error {
+		return c.sdk.Instances.Delete(ctx, []string{id}, nil, true)
+	}); err != nil {
 		// Verify the end state before believing the failure: if
 		// the instance is still there, the error is real.
 		if _, getErr := c.GetInstance(ctx, id); !errors.Is(getErr, ErrNotFound) {
@@ -140,7 +193,10 @@ func (c *verdaClient) DeleteInstanceWithVolumes(ctx context.Context, id string) 
 	// Sweep the now-detached data volumes, tolerating ones that are
 	// already gone.
 	for _, volumeID := range dataVolumeIDs {
-		if volErr := c.sdk.Volumes.DeleteVolume(ctx, volumeID, true); volErr != nil && !isNotFoundError(volErr) {
+		volErr := withAuthRetryErr(ctx, c, func() error {
+			return c.sdk.Volumes.DeleteVolume(ctx, volumeID, true)
+		})
+		if volErr != nil && !isNotFoundError(volErr) {
 			return fmt.Errorf("deleting volume %s: %w", volumeID, volErr)
 		}
 	}
@@ -148,29 +204,41 @@ func (c *verdaClient) DeleteInstanceWithVolumes(ctx context.Context, id string) 
 }
 
 func (c *verdaClient) CreateStartupScript(ctx context.Context, name, script string) (*verda.StartupScript, error) {
-	return c.sdk.StartupScripts.AddStartupScript(ctx, &verda.CreateStartupScriptRequest{Name: name, Script: script})
+	return withAuthRetry(ctx, c, func() (*verda.StartupScript, error) {
+		return c.sdk.StartupScripts.AddStartupScript(ctx, &verda.CreateStartupScriptRequest{Name: name, Script: script})
+	})
 }
 
 func (c *verdaClient) GetStartupScript(ctx context.Context, id string) (*verda.StartupScript, error) {
-	return c.sdk.StartupScripts.GetStartupScriptByID(ctx, id)
+	return withAuthRetry(ctx, c, func() (*verda.StartupScript, error) {
+		return c.sdk.StartupScripts.GetStartupScriptByID(ctx, id)
+	})
 }
 
 func (c *verdaClient) DeleteStartupScript(ctx context.Context, id string) error {
-	return c.sdk.StartupScripts.DeleteStartupScript(ctx, id)
+	return withAuthRetryErr(ctx, c, func() error {
+		return c.sdk.StartupScripts.DeleteStartupScript(ctx, id)
+	})
 }
 
 func (c *verdaClient) ListPrivateNetworks(ctx context.Context) ([]verda.PrivateNetwork, error) {
-	return c.sdk.PrivateNetworks.Get(ctx)
+	return withAuthRetry(ctx, c, func() ([]verda.PrivateNetwork, error) {
+		return c.sdk.PrivateNetworks.Get(ctx)
+	})
 }
 
 func (c *verdaClient) CreatePrivateNetwork(
 	ctx context.Context, req verda.CreatePrivateNetworkRequest,
 ) (*verda.PrivateNetwork, error) {
-	return c.sdk.PrivateNetworks.Create(ctx, req)
+	return withAuthRetry(ctx, c, func() (*verda.PrivateNetwork, error) {
+		return c.sdk.PrivateNetworks.Create(ctx, req)
+	})
 }
 
 func (c *verdaClient) DeletePrivateNetwork(ctx context.Context, id string) error {
-	if err := c.sdk.PrivateNetworks.Delete(ctx, id); err != nil {
+	if err := withAuthRetryErr(ctx, c, func() error {
+		return c.sdk.PrivateNetworks.Delete(ctx, id)
+	}); err != nil {
 		if isNotFoundError(err) {
 			return fmt.Errorf("%w: private network %s", ErrNotFound, id)
 		}
@@ -180,17 +248,23 @@ func (c *verdaClient) DeletePrivateNetwork(ctx context.Context, id string) error
 }
 
 func (c *verdaClient) ListSubnets(ctx context.Context, networkID string) ([]verda.Subnet, error) {
-	return c.sdk.PrivateNetworks.GetSubnets(ctx, networkID)
+	return withAuthRetry(ctx, c, func() ([]verda.Subnet, error) {
+		return c.sdk.PrivateNetworks.GetSubnets(ctx, networkID)
+	})
 }
 
 func (c *verdaClient) CreateSubnet(
 	ctx context.Context, networkID string, req verda.CreateSubnetRequest,
 ) (*verda.Subnet, error) {
-	return c.sdk.PrivateNetworks.CreateSubnet(ctx, networkID, req)
+	return withAuthRetry(ctx, c, func() (*verda.Subnet, error) {
+		return c.sdk.PrivateNetworks.CreateSubnet(ctx, networkID, req)
+	})
 }
 
 func (c *verdaClient) DeleteSubnet(ctx context.Context, networkID, subnetID string) error {
-	if err := c.sdk.PrivateNetworks.DeleteSubnet(ctx, networkID, subnetID); err != nil {
+	if err := withAuthRetryErr(ctx, c, func() error {
+		return c.sdk.PrivateNetworks.DeleteSubnet(ctx, networkID, subnetID)
+	}); err != nil {
 		if isNotFoundError(err) {
 			return fmt.Errorf("%w: subnet %s", ErrNotFound, subnetID)
 		}
